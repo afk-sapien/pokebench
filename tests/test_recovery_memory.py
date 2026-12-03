@@ -9,6 +9,7 @@ from pokeagent_bench import own_release, submission
 from pokeagent_bench.core import Limits, core_provenance, digest, emulator_manifest, encoded
 from pokeagent_bench.memory import CONFIG, search, validate
 from pokeagent_bench.recovery import atomic, lock_run, pack, resume, unpack
+from pokeagent_bench import runner as runner_module
 from pokeagent_bench.runner import run
 from pokeagent_bench.session import Session
 
@@ -106,13 +107,51 @@ def test_pause_resume_preserves_context_counters_and_active_time(tmp_path):
         resume(rom, session.output, engine_factory=factory)
 
 
+def test_a_resume_that_stops_before_its_first_checkpoint_resumes_again(tmp_path, monkeypatch):
+    # The runner writes the resume audit row before its first checkpoint commits the logs. A resume that stops
+    # in between leaves only that row past the checkpoint, so the next resume keeps the row and continues.
+    session, rom, _ = setup_run(tmp_path)
+    root = session.output
+    real = runner_module.write_json
+
+    def killed(path, value):
+        if path.name == 'manifest.json':
+            raise RuntimeError('killed')
+        real(path, value)
+
+    monkeypatch.setattr(runner_module, 'write_json', killed)
+    restored = resume(rom, root, engine_factory=factory)
+    with pytest.raises(RuntimeError, match='killed'):
+        run(restored, Provider())
+    restored.engine.close()
+    restored.run_lease.close()
+    monkeypatch.setattr(runner_module, 'write_json', real)
+    final = run(resume(rom, root, engine_factory=factory), Provider())
+    assert final['stop_reason'] == 'model_call_budget'
+    assert final['actions'] == final['usage']['calls'] == 4
+    rows = [json.loads(x) for x in (root / 'decisions.jsonl').read_text().splitlines()]
+    assert [x['index'] for x in rows] == [1, 2, 3, 4]
+    audits = [json.loads(x) for x in (root / 'memory.jsonl').read_text().splitlines()]
+    assert [x['decision'] for x in audits if x['kind'] == 'resume'] == [2, 2]
+
+
 @pytest.mark.parametrize('corruption,match', [
     ('checksum', 'checksum'), ('manifest', 'manifest'), ('rom', 'ROM'),
-    ('log', 'log'), ('pending', 'uncertain')])
+    ('log', 'log'), ('memory', 'log'), ('memory_edit', 'log'), ('pending', 'uncertain')])
 def test_recovery_refuses_unsafe_continuation(tmp_path, corruption, match):
     session, rom, _ = setup_run(tmp_path)
     root = session.output
-    if corruption == 'checksum':
+    resume_row = encoded({'decision': 2, 'frame': 4, 'kind': 'resume'}).decode() + '\n'
+    if corruption == 'memory':
+        # Only resume rows may follow the committed memory log.
+        with (root / 'memory.jsonl').open('a') as stream:
+            stream.write(resume_row + encoded({'decision': 2, 'frame': 4, 'kind': 'journal'}).decode() + '\n')
+    elif corruption == 'memory_edit':
+        # And the committed part must be unchanged.
+        committed = (root / 'memory.jsonl').read_text()
+        assert committed
+        (root / 'memory.jsonl').write_text(committed.replace('"decision":1', '"decision":9', 1) + resume_row)
+    elif corruption == 'checksum':
         wrapper = json.loads((root / 'recovery.json').read_text())
         wrapper['sha256'] = 'wrong'
         atomic(root / 'recovery.json', wrapper)

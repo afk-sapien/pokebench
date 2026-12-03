@@ -154,10 +154,32 @@ def load_checkpoint(rom, root):
         raise ValueError('Completed, exhausted, or failed runs cannot be resumed')
     for name, expected in saved['logs'].items():
         path = root / name
-        actual = digest(path.read_bytes()) if path.exists() else None
-        if actual != expected:
+        data = path.read_bytes() if path.exists() else None
+        if (None if data is None else digest(data)) != expected and not (
+                name == 'memory.jsonl' and _resume_rows_past(data, expected)):
             raise ValueError('Uncommitted or changed run log. Refusing rollback or duplicated actions')
     return saved, manifest
+
+
+def _resume_rows_past(data, expected):
+    """True when the memory log is the committed one followed only by resume audit rows.
+
+    The runner writes a resume's audit row before its first checkpoint commits the logs, so a resume that
+    stopped in between leaves that row and nothing else. The row records a real attempt, so it stays.
+    """
+    lines = data.splitlines(keepends=True) if data else []
+    while lines and lines[-1].endswith(b'\n'):
+        try:
+            row = json.loads(lines[-1])
+        except ValueError:
+            return False
+        if not isinstance(row, dict) or row.get('kind') != 'resume':
+            return False
+        lines.pop()
+        committed = b''.join(lines)
+        if digest(committed) == expected or (not committed and expected is None):
+            return True
+    return False
 
 
 def _read_json(path):
