@@ -289,11 +289,17 @@ def resume(rom, root, *, engine_factory=None, clock=time.monotonic):
             session.usage['calls'] += 1
             session.usage['accounting_complete'] = False
             session.usage['unreported_token_reserve'] = session.usage.get('unreported_token_reserve', 0) + reserve
-            session.limits = replace(session.limits,
-                                     max_total_tokens=max(0, session.limits.max_total_tokens - reserve))
+            left = session.limits.max_total_tokens - reserve
+            # A cap must stay positive. When the reserve leaves none, the cap keeps its last value and the run
+            # ends below, as it does whenever the reserve leaves no more than the tokens already reported.
+            if left > 0:
+                session.limits = replace(session.limits, max_total_tokens=left)
+            exhausted = left <= session.usage['input_tokens'] + session.usage['output_tokens']
             session.resume_metadata.update(token_reserve=reserve, set_aside=in_flight.get('set_aside'))
         errors = root / 'provider-errors.jsonl'
         session.provider_errors = [json.loads(line) for line in errors.read_text().splitlines()] if errors.exists() else []
+        if uncertain and exhausted:
+            session.finish('token_budget')
         return session
     except BaseException:
         if engine:

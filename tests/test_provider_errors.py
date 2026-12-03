@@ -268,6 +268,33 @@ def test_a_reopen_cut_short_is_finished_by_the_next_one(tmp_path, monkeypatch):
     resume(rom, root, engine_factory=factory).close()
 
 
+def test_reserves_that_use_up_the_token_budget_end_the_run_on_resume(tmp_path):
+    # Two failed calls with unknown usage on a 100k run. The second 64k reserve leaves no tokens, so the
+    # resume ends the run as token budget exhausted instead of building a cap of 0 and refusing every resume.
+    session, rom = start(tmp_path, calls=6)
+    root = session.output
+    assert run(session, Flaky(failures={4: 1}, reply=True))['stop_reason'] == 'provider_error'
+    reopen(rom, root)
+    restored = resume(rom, root, engine_factory=factory)
+    assert restored.limits.max_total_tokens == Limits().max_total_tokens - DEFAULT_RESERVE
+    assert run(restored, Flaky(failures={4: 1}, reply=True))['stop_reason'] == 'provider_error'
+    reopen(rom, root)
+    restored = resume(rom, root, engine_factory=factory)
+    assert restored.status()['stop_reason'] == 'token_budget'
+    assert restored.limits.max_total_tokens == Limits().max_total_tokens - DEFAULT_RESERVE
+    fresh = Flaky()
+    final = run(restored, fresh)
+    assert fresh.seen == []  # no model call after the budget is gone
+    assert final['state'] == 'finished' and final['stop_reason'] == 'token_budget'
+    assert (final['usage']['calls'], final['actions'], final['usage']['input_tokens']) == (4, 2, 20)
+    assert final['usage']['unreported_token_reserve'] == 2 * DEFAULT_RESERVE
+    result = json.loads((root / 'result.json').read_text())
+    assert [row['set_aside'] for row in result['provider_errors']] == ['provider-error-01', 'provider-error-02']
+    assert not (root / 'pending.json').exists()
+    with pytest.raises(ValueError, match='cannot be resumed'):
+        resume(rom, root, engine_factory=factory)
+
+
 def smoke_suite(tmp_path, monkeypatch, outage, *, reply=False, limits=Limits(max_model_calls=4)):
     """The smoke suite with its first task played by Flaky, which fails at the frames in outage."""
     smoke = quick_run.SUITES['smoke'][2]
