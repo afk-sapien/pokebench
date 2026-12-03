@@ -304,6 +304,42 @@ def test_resume_names_the_cli_build_the_run_used(tmp_path):
     restored.close()
 
 
+class Saves(FakeEngine):
+    """An engine that counts its saves and fails them once broken."""
+
+    def __init__(self):
+        super().__init__()
+        self.saves, self.broken = 0, False
+
+    def save(self):
+        self.saves += 1
+        if self.broken:
+            raise OSError('disk full')
+        return super().save()
+
+
+def test_close_writes_final_state_once(tmp_path):
+    engine = Saves()
+    session = Session(engine, tmp_path / 'run', {'rom_sha256': 'x'}, track='visual',
+                      limits=Limits(max_model_calls=4), clock=lambda: 100)
+    before = engine.saves
+    session.close()
+    assert engine.saves - before == 1
+    assert (session.output / 'final.state').read_bytes() == b'fake-state-0'
+
+
+def test_close_releases_the_engine_and_the_run_lock_when_the_final_save_fails(tmp_path):
+    engine = Saves()
+    session = Session(engine, tmp_path / 'run', {'rom_sha256': 'x'}, track='visual',
+                      limits=Limits(max_model_calls=4), clock=lambda: 100)
+    engine.broken = True
+    with pytest.raises(OSError, match='disk full'):
+        session.close()
+    assert engine.closed
+    lock_run(session.output).close()
+    session.close()  # a second close does nothing
+
+
 def test_committed_pending_and_writer_lock(tmp_path):
     session, rom, _ = setup_run(tmp_path)
     atomic(session.output / 'pending.json', {'decision': 2})

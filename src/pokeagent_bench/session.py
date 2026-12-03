@@ -446,12 +446,17 @@ class Session:
 
     def close(self):
         with self.lock:
-            if not self.closed:
+            if self.closed:
+                return
+            self.closed = True
+            try:
+                # finish writes final.state when the run ends, and act refuses to run frames after that.
                 self.finish("interrupted")
-                (self.output / "final.state").write_bytes(self.engine.save())
-                self.engine.close()
-                self.closed = True
-                self.run_lease.close()
+            finally:
+                try:
+                    self.engine.close()
+                finally:
+                    self.run_lease.close()
 
 
 def replay(rom: Path, run: Path, *, rescore=None):
