@@ -1,5 +1,6 @@
 import json
 import shutil
+import tracemalloc
 import zipfile
 
 import pytest
@@ -394,6 +395,38 @@ def test_large_or_broken_archives_are_refused(world, bundle, monkeypatch):
     monkeypatch.setattr(submission, 'ATTACHMENT_LIMIT', 100)
     with pytest.raises(ValueError, match='larger than'):
         check(world)
+
+
+@pytest.mark.parametrize('method', [zipfile.ZIP_BZIP2, zipfile.ZIP_LZMA])
+def test_bundles_use_only_stored_or_deflate_members(tmp_path, method):
+    # bzip2 and lzma members decompress with no output bound, so a small member could fill memory.
+    path = tmp_path / 'bundle.zip'
+    with zipfile.ZipFile(path, 'w') as archive:
+        archive.writestr('plan.json', b'{}', compress_type=zipfile.ZIP_DEFLATED)
+        archive.writestr('submit.json', b'{}', compress_type=method)
+    with pytest.raises(ValueError, match='compression method other than stored or deflate'):
+        submission.open_bundle(path)
+
+
+def test_a_member_that_inflates_past_its_recorded_size_is_read_in_bounded_chunks(tmp_path):
+    # The zip header says 100 bytes, but the deflate stream holds 40 MB of zeros. Reading the member whole
+    # inflated all of it before zipfile cut it to 100 bytes.
+    path = tmp_path / 'bundle.zip'
+    with zipfile.ZipFile(path, 'w', zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr('cell-0001/actions.jsonl', bytes(40_000_000))
+    data = bytearray(path.read_bytes())
+    assert len(data) < 100_000
+    central = data.index(b'PK\x01\x02')
+    data[22:26] = data[central + 24:central + 28] = (100).to_bytes(4, 'little')
+    path.write_bytes(data)
+    tracemalloc.start()
+    try:
+        with pytest.raises(ValueError, match='damaged'):
+            submission.open_bundle(path)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert peak < 8_000_000
 
 
 def test_only_the_accepted_harness_version_passes(world, bundle, monkeypatch):

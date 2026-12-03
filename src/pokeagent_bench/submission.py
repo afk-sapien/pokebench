@@ -30,6 +30,7 @@ SELF_REPORTED = ('model identity', 'token counts', 'attempts', 'no outside help'
 CAMPAIGN_TASK = 'campaign-full-game'
 ATTACHMENT_LIMIT = 25_000_000  # GitHub issue attachment limit
 UNPACKED_LIMIT = 500_000_000
+READ_CHUNK = 1 << 20
 REPLAY_FILES = ('manifest.json', 'actions.jsonl', 'result.json')
 MEMBER = re.compile(r'plan\.json|submit\.json|cell-\d{4}/(?:' + '|'.join(
     re.escape(name) for name in REPLAY_FILES) + ')')
@@ -289,12 +290,21 @@ def open_bundle(path):
             raise ValueError(f'Bundle holds an entry that is not allowed: {refused[0]!r}')
         if len(set(names)) != len(names):
             raise ValueError('Bundle holds the same file twice')
+        # bzip2 and lzma members decompress with no output bound.
+        if any(entry.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED) for entry in entries):
+            raise ValueError('Bundle uses a compression method other than stored or deflate')
         if sum(entry.file_size for entry in entries) > UNPACKED_LIMIT:
             raise ValueError('Bundle unpacks to more than the size limit')
+        files = {}
         try:
-            return {entry.filename: archive.read(entry) for entry in entries}
+            for entry in entries:
+                # zipfile ends each member at its recorded size, which the sum above bounds. Reading it whole
+                # inflates the full stream first, so a member that inflates far past that size is read in chunks.
+                with archive.open(entry) as stream:
+                    files[entry.filename] = b''.join(iter(lambda: stream.read(READ_CHUNK), b''))
         except (zipfile.BadZipFile, OSError, EOFError, ValueError):
             raise ValueError('Bundle is damaged') from None
+        return files
 
 
 def parse(files, name):
