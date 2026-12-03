@@ -4,6 +4,7 @@ from collections import Counter, OrderedDict, deque
 from dataclasses import asdict, replace
 from datetime import datetime, timezone
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -97,17 +98,40 @@ def lock_run(root):
     return stream
 
 
+class LogDigest:
+    """The sha256 of an append-only run log, brought up to date by reading only the bytes added since last time.
+
+    Rereading the three logs in full at every checkpoint made a run of N decisions read them about N squared
+    over 2 times, 2.6 TB on an 8k decision Long run. Resume still hashes each whole log.
+    """
+
+    def __init__(self):
+        self.size, self.state = 0, hashlib.sha256()
+
+    def read(self, stream):
+        if os.fstat(stream.fileno()).st_size < self.size:
+            # The log shrank, so it was rewritten. Hash it again from the start.
+            self.size, self.state = 0, hashlib.sha256()
+        stream.seek(self.size)
+        while chunk := stream.read(1 << 20):
+            self.state.update(chunk)
+            self.size += len(chunk)
+        return self.state.hexdigest()
+
+
 def checkpoint(session, state):
     if session.engine is None:
         return
+    digests = session.__dict__.setdefault('log_digests', {})
     logs = {}
     for name in LOGS:
         path = session.output / name
         if path.exists():
             with path.open('rb') as stream:
                 os.fsync(stream.fileno())
-            logs[name] = digest(path.read_bytes())
+                logs[name] = digests.setdefault(name, LogDigest()).read(stream)
         else:
+            digests.pop(name, None)
             logs[name] = None
     capture = getattr(session.engine, 'checkpoint', None)
     restore = getattr(session.engine, 'restore_checkpoint', None)
@@ -131,7 +155,8 @@ def mark_pending(session, index):
 
 
 def load_checkpoint(rom, root):
-    """The verified checkpoint and manifest of a run, refusing any run this code cannot continue exactly."""
+    """The verified checkpoint, manifest and log digests of a run, refusing any run this code cannot continue
+    exactly."""
     wrapper = json.loads((root / 'recovery.json').read_text())
     if digest(encoded(wrapper['payload'])) != wrapper['sha256']:
         raise ValueError('Recovery checkpoint checksum mismatch')
@@ -152,13 +177,18 @@ def load_checkpoint(rom, root):
         raise ValueError('Resume ROM checksum mismatch')
     if saved['session']['reason'] not in (None, 'paused'):
         raise ValueError('Completed, exhausted, or failed runs cannot be resumed')
+    digests = {}
     for name, expected in saved['logs'].items():
         path = root / name
-        data = path.read_bytes() if path.exists() else None
-        if (None if data is None else digest(data)) != expected and not (
-                name == 'memory.jsonl' and _resume_rows_past(data, expected)):
+        actual = None
+        if path.exists():
+            digests[name] = LogDigest()
+            with path.open('rb') as stream:
+                actual = digests[name].read(stream)
+        if actual != expected and not (name == 'memory.jsonl' and actual is not None
+                                       and _resume_rows_past(path.read_bytes(), expected)):
             raise ValueError('Uncommitted or changed run log. Refusing rollback or duplicated actions')
-    return saved, manifest
+    return saved, manifest, digests
 
 
 def _resume_rows_past(data, expected):
@@ -231,7 +261,7 @@ def reopen(rom, root):
         if (marker.get('phase') != IN_FLIGHT or result is None or error is None
                 or result.get('stop_reason') != 'provider_error' or error.get('kind') != 'provider_error'):
             return None
-        saved, _ = load_checkpoint(rom, root)
+        saved, _, _ = load_checkpoint(rom, root)
         if marker.get('decision') != saved['runner']['decision_index'] + 1:
             return None
         reserve = error.get('token_reserve')
@@ -255,7 +285,7 @@ def resume(rom, root, *, engine_factory=None, clock=time.monotonic):
     lease = lock_run(root)
     engine = None
     try:
-        saved, manifest = load_checkpoint(rom, root)
+        saved, manifest, digests = load_checkpoint(rom, root)
         pending = root / 'pending.json'
         in_flight = json.loads(pending.read_text()) if pending.exists() else {}
         uncertain = in_flight.get('phase') == UNCERTAIN
@@ -298,6 +328,8 @@ def resume(rom, root, *, engine_factory=None, clock=time.monotonic):
         session.clock, session.started = clock, clock() - saved['elapsed']
         session.ended, session.reason, session.closed = None, None, False
         session.lock, session.run_lease = threading.RLock(), lease
+        # The whole logs were just verified, so checkpoints continue their digests from here.
+        session.log_digests = digests
         session.resume_state = saved['runner']
         resumed_at = datetime.now(timezone.utc)
         session.resume_metadata = {'checkpoint_saved_at': saved['saved_at'], 'restored_elapsed': saved['elapsed'],

@@ -1,5 +1,7 @@
+from collections import Counter
 from copy import deepcopy
 import json
+from pathlib import Path
 import shlex
 
 import pytest
@@ -8,7 +10,7 @@ from conftest import FakeEngine
 from pokeagent_bench import own_release, submission
 from pokeagent_bench.core import Limits, core_provenance, digest, emulator_manifest, encoded
 from pokeagent_bench.memory import CONFIG, search, validate
-from pokeagent_bench.recovery import atomic, lock_run, pack, resume, unpack
+from pokeagent_bench.recovery import LOGS, atomic, checkpoint, lock_run, pack, resume, unpack
 from pokeagent_bench import runner as runner_module
 from pokeagent_bench.runner import run
 from pokeagent_bench.session import Session
@@ -133,6 +135,66 @@ def test_a_resume_that_stops_before_its_first_checkpoint_resumes_again(tmp_path,
     assert [x['index'] for x in rows] == [1, 2, 3, 4]
     audits = [json.loads(x) for x in (root / 'memory.jsonl').read_text().splitlines()]
     assert [x['decision'] for x in audits if x['kind'] == 'resume'] == [2, 2]
+
+
+class Counted:
+    """A log file opened for reading that counts the bytes read from it."""
+
+    def __init__(self, stream, name, counts):
+        self.stream, self.name, self.counts = stream, name, counts
+
+    def read(self, *args):
+        data = self.stream.read(*args)
+        self.counts[self.name] += len(data)
+        return data
+
+    def __getattr__(self, key):
+        return getattr(self.stream, key)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *details):
+        self.stream.close()
+
+
+def test_checkpoints_read_each_log_byte_once_and_resume_verifies_the_whole_log(tmp_path, monkeypatch):
+    # Every checkpoint used to reread all three logs, so a run of N decisions read its logs about N squared over 2
+    # times. A checkpoint now reads only what was appended since the last one, and resume reads each log in full.
+    counts = Counter()
+    real = Path.open
+
+    def counted(self, mode='r', *args, **kwargs):
+        stream = real(self, mode, *args, **kwargs)
+        return Counted(stream, self.name, counts) if self.name in LOGS and mode == 'rb' else stream
+
+    monkeypatch.setattr(Path, 'open', counted)
+    rom = tmp_path / 'test.gb'
+    rom.write_bytes(b'fake rom')
+    session = Session(FakeEngine(), tmp_path / 'run', {'rom_sha256': digest(rom.read_bytes())},
+                      track='visual', limits=Limits(max_model_calls=8), journal=True, clock=lambda: 100)
+    assert run(session, Provider(), pause_after_decisions=4)['state'] == 'paused'
+    root = session.output
+    sizes = {name: (root / name).stat().st_size for name in LOGS}
+    assert all(sizes.values()) and dict(counts) == sizes
+    counts.clear()
+    final = run(resume(rom, root, engine_factory=factory), Provider())
+    assert final['stop_reason'] == 'model_call_budget' and final['usage']['calls'] == 8
+    assert dict(counts) == {name: (root / name).stat().st_size for name in LOGS}
+    with pytest.raises(ValueError, match='cannot be resumed'):
+        resume(rom, root, engine_factory=factory)
+
+
+def test_a_checkpoint_rehashes_a_log_that_shrank(tmp_path):
+    session, rom, _ = setup_run(tmp_path)
+    root = session.output
+    restored = resume(rom, root, engine_factory=factory)
+    kept = (root / 'actions.jsonl').read_bytes().splitlines(keepends=True)[0]
+    (root / 'actions.jsonl').write_bytes(kept)
+    checkpoint(restored, unpack(json.loads((root / 'recovery.json').read_text())['payload'])['runner'])
+    logs = unpack(json.loads((root / 'recovery.json').read_text())['payload'])['logs']
+    assert logs['actions.jsonl'] == digest(kept)
+    restored.close()
 
 
 @pytest.mark.parametrize('corruption,match', [
